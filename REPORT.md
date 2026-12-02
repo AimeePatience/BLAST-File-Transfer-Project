@@ -61,7 +61,7 @@ module.
 
 ## 4. Results
 
-![BLAST throughput vs. packet loss rate](throughput_vs_loss.png)
+![BLAST throughput vs. packet loss rate](results/throughput_vs_loss.png)
 
 Mean over 2 runs per loss rate (raw data in `results.csv`, per-loss
 means in `results_avg.csv`):
