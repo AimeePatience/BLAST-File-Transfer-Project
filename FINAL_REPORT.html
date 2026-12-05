@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>BLAST over UDP - Final Project Report</title>
+<style>
+  @page { margin: 1.8cm; }
+  body { font-family: 'Times New Roman', Times, serif;
+         font-size: 12pt; line-height: 1.35; color: #1a1a1a;
+         max-width: 46em; margin: 0 auto; padding: 0.5em; }
+  h1 { font-size: 16pt; border-bottom: 2px solid #333; padding-bottom: .25em; }
+  h2 { font-size: 13pt; margin-top: 1.1em; border-bottom: 1px solid #ccc;
+       padding-bottom: .15em; }
+  h3 { font-size: 12pt; margin-top: 1em; }
+  p, li { margin: 0.35em 0; }
+  table { border-collapse: collapse; margin: 0.7em 0; font-size: 10pt; }
+  th, td { border: 1px solid #999; padding: 2px 7px; text-align: left; }
+  th { background: #eee; }
+  code { font-family: Consolas, 'Courier New', monospace; font-size: 10pt;
+         background: #f4f4f4; padding: 1px 4px; border-radius: 3px; }
+  pre { background: #f6f8fa; border: 1px solid #ddd; border-radius: 4px;
+        padding: 7px 10px; overflow-x: auto; font-size: 8.5pt;
+        line-height: 1.25; }
+  pre code { background: none; padding: 0; }
+  img { max-width: 100%; }
+  hr { border: none; border-top: 1px solid #ccc; margin: 1.4em 0; }
+  blockquote { border-left: 3px solid #ccc; margin-left: 0;
+               padding-left: 1em; color: #444; }
+</style></head><body>
+<h1>BLAST over UDP — Final Project Report</h1>
+<p><strong>CSc412 Computer Networks (Prof. K. Ravindran), CCNY, Fall 2026</strong></p>
+<p>Patience Divine Aimee IZERE (sender) · Hirwa Divin IRADUKUNDA (receiver) ·
+Gaju Dorcas BWENGE (garbler, tests, report)</p>
+<p>Source code: <a href="https://github.com/AimeePatience/BLAST-File-Transfer-Project">https://github.com/AimeePatience/BLAST-File-Transfer-Project</a>
+(branch <code>review-fixes</code>)</p>
+<hr />
+<h2>1. Introduction</h2>
+<p>BLAST moves a 10–15 MB file between two machines over UDP with minimal
+acknowledgement traffic. TCP provides ordering, retransmission and
+connection management for free; UDP provides none, so we rebuilt the
+parts of reliability that file transfer needs, in a leaner form.</p>
+<ul>
+<li><strong>Phase 1 — setup:</strong> <code>FILE_HDR</code> (file size, record size
+  256/512/1024, name, proposed M) → <code>FILE_HDR_ACK</code> with granted M.</li>
+<li><strong>Phase 2 — transfer:</strong> blasts of ≤ M records; each packet holds ≤ 16
+  records in ≤ 16 segments <code>{(st_rec, end_rec), ...}</code>. Each blast ends
+  with <code>IS_BLAST_OVER(Mst,Mfin)</code> → <code>REC_MISS</code> (missing ranges) → resend
+  only those, until the list is empty.</li>
+<li><strong>Phase 3 — disconnect:</strong> <code>FIN</code>, then the receiver lingers to answer
+  repeated queries.</li>
+</ul>
+<h2>2. Protocol state machines</h2>
+<table>
+<thead>
+<tr>
+<th>Side</th>
+<th>State</th>
+<th>Event → action → next state</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Sender</td>
+<td>SETUP</td>
+<td>ACK → first blast → BLAST. Timeout → resend header (≤10 tries).</td>
+</tr>
+<tr>
+<td>Sender</td>
+<td>BLAST</td>
+<td>Records sent → send query → QUERY.</td>
+</tr>
+<tr>
+<td>Sender</td>
+<td>QUERY</td>
+<td>Non-empty REC_MISS → resend, query again. Empty → next blast or FIN. Timeout → query again (backoff).</td>
+</tr>
+<tr>
+<td>Receiver</td>
+<td>IDLE</td>
+<td>FILE_HDR → open file, ACK → RECEIVING.</td>
+</tr>
+<tr>
+<td>Receiver</td>
+<td>RECEIVING</td>
+<td>DATA → store/mark. Query → REC_MISS. FIN + complete → LINGER.</td>
+</tr>
+<tr>
+<td>Receiver</td>
+<td>LINGER</td>
+<td>Query → REC_MISS. Linger over → exit.</td>
+</tr>
+</tbody>
+</table>
+<h2>3. Design: challenges and solutions</h2>
+<p><strong>3.1 Unreliable datagrams.</strong> Data is keyed by record number, never
+arrival order: the receiver <code>pwrite()</code>s record <code>r</code> at offset <code>r × record_size</code>
+and sets a bitmap bit. Duplicates rewrite identical bytes, late packets
+land correctly, lost packets leave zero bits, and the same bitmap
+generates <code>REC_MISS</code>. The short final record is clipped to file size.</p>
+<p><strong>3.2 Timeouts and stale answers.</strong> DATA loss needs no timer, the
+blast-end query finds it. <code>FILE_HDR</code> retries every 1 s (10 tries);
+<code>IS_BLAST_OVER</code> starts at 50 ms, doubling to 400 ms on consecutive
+silence (20 tries). A delayed <code>REC_MISS</code> from an earlier round could be
+mistaken for the current one, so each query carries a sequence number
+the receiver echoes; mismatched answers are ignored.</p>
+<p><strong>3.3 Wire format.</strong> A packed 24-byte little-endian header
+<code>{type, nseg, record_size, file_size, blast_start, blast_end, param,
+flags, checksum}</code> (<code>htole*</code> conversions, host byte order independent),
+then <code>nseg</code> segment records, then payload. Network input is never
+trusted: ranges and lengths are validated before writing, filenames are
+basename-reduced, and <code>REC_MISS</code> length is checked. A 16-bit RFC 1071
+checksum is not cryptographic, it catches accidental corruption only;
+the garbler's <code>BLAST_CORRUPT</code> mode exercises this path. <code>file_size</code> is
+32-bit,
+files ≥ 4 GiB are rejected, not truncated.</p>
+<p><strong>3.4 Packing.</strong> Datagrams are capped at 1400 bytes (no IP fragmentation,
+one lost fragment would lose the whole datagram). A builder adds one
+record at a time, extending the current segment when contiguous and
+opening a new one otherwise, flushing when any limit (16 records, 16
+segments, 1400 bytes) would break. The same builder serves first
+transmissions and retransmissions. Trade-off: ~5 records/packet at
+256 B, 2 at 512 B, 1 at 1024 B, under the 16-record spec maximum, in
+exchange for fragmentation-free delivery.</p>
+<p>Worked example — blast 0–9 loses records 2–3 and 8:</p>
+<pre><code>sender   DATA records 0..9
+sender   IS_BLAST_OVER(0,9) query #1
+receiver REC_MISS {(2,3), (8,8)} #1
+sender   DATA segments {(2,3), (8,8)}
+sender   IS_BLAST_OVER(0,9) query #2
+receiver REC_MISS {} #2        → blast complete
+</code></pre>
+<p><strong>3.5 Asynchronous I/O.</strong> A reader thread (<code>reader.c</code>) keeps a 2M-record
+ring, the current blast (for disk-free retransmission) plus one blast
+of read-ahead; the blast's records are released only after the empty
+<code>REC_MISS</code>, so retransmissions never need disk access; packets flush
+early rather than wait for the disk. A writer thread (<code>writer.c</code>)
+drains a bounded M-segment queue with <code>pwrite()</code>; overflow
+back-pressures the network thread and any kernel drops are recovered
+by <code>REC_MISS</code>. The receiver also counts <em>distinct</em> records in its
+bitmap, and the last blast is confirmed only after the queue is
+written, so a disk error fails both sides. We test
+this path with <code>BLAST_DISK_DELAY_US</code> since the page cache normally
+stays ahead.</p>
+<p><strong>3.6 Setup and teardown.</strong> A duplicate <code>FILE_HDR</code> is re-ACKed <em>without</em>
+reopening the file (our first version truncated on every header, a
+delayed duplicate could have erased received data). M is negotiated:
+the receiver grants <code>min(proposed, limit)</code> clamped to 200–10000, the
+limit being <code>max_M</code>/<code>BLAST_MAX_M</code> or an estimate of socket-buffer
+capacity (buffer size / 2304 × records/datagram). There is no FIN ack,
+so <code>FIN</code> is sent five times 20 ms apart; the receiver honours it only
+when every record arrived, then lingers 5 s. It serves only the first
+sender's address and aborts after 30 s of silence.</p>
+<p><strong>3.7 Buffers.</strong> We request 4 MB socket buffers (kernel caps at
+<code>net.core.rmem_max</code>, 7.5 MB on our machine) and use the granted size
+for the M estimate. A Raspberry Pi test unit has the 208 KB default
+and granted M = 368 for a proposal of 2000.</p>
+<p><strong>3.8 Measuring.</strong> A local network rarely loses packets, so the garbler
+drops each outgoing datagram with probability p on <em>both</em> peers
+(data and control) and can flip bits. Correctness is verified by
+sha256 of sent vs. received files, never by trusting a success
+message. Trap we hit: an early version slept 600 ms after FIN and
+counted it, a ~0.08 s transfer reported ~6 MB/s instead of 160+. We
+now stop the clock before teardown and report medians over 5 runs.</p>
+<h2>4. Experimental setup</h2>
+<ul>
+<li>Sender/receiver as separate processes on one Linux machine over
+  loopback UDP/IPv4 (kernel 7.2.15, <code>net.core.rmem_max</code> = 7,500,000;
+  <code>results/env.txt</code>). A two-machine run is in §5.1.</li>
+<li>12 MiB <code>/dev/urandom</code> file; 512 B records; M = 2000; loss rates
+  0–30 %; <strong>five runs each</strong> (35 transfers).</li>
+<li>Loss: <code>BLAST_LOSS=p</code>, independent per datagram on both peers.</li>
+<li>Correctness matrix (<code>make test</code>, <code>scripts/edge_tests.sh</code>): file sizes
+  0/1/511/512/513/3,000,001 B; record sizes 256/512/1024; M = 200/777/
+  2000/10000; 10 %/30 % loss; 5–10 % bit corruption; no receiver,
+  duplicate <code>FILE_HDR</code>, premature <code>FIN</code>, failing disk write, slow disks
+  both sides. <strong>All 41 checks pass</strong>, also under ThreadSanitizer and
+  ASan/UBSan.</li>
+</ul>
+<h2>5. Results</h2>
+<p><img alt="BLAST throughput vs. packet loss rate" src="results/throughput_vs_loss.png" /></p>
+<table>
+<thead>
+<tr>
+<th>loss %</th>
+<th>median MB/s</th>
+<th>mean MB/s</th>
+<th>std dev</th>
+<th>mean retransmits</th>
+<th>sha256</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td>162.9</td>
+<td>158.9</td>
+<td>11.2</td>
+<td>0.0</td>
+<td>5/5 ok</td>
+</tr>
+<tr>
+<td>1</td>
+<td>119.4</td>
+<td>121.1</td>
+<td>25.0</td>
+<td>0.2</td>
+<td>5/5 ok</td>
+</tr>
+<tr>
+<td>2</td>
+<td>65.4</td>
+<td>83.2</td>
+<td>39.9</td>
+<td>1.8</td>
+<td>5/5 ok</td>
+</tr>
+<tr>
+<td>5</td>
+<td>63.5</td>
+<td>55.3</td>
+<td>26.9</td>
+<td>3.2</td>
+<td>5/5 ok</td>
+</tr>
+<tr>
+<td>10</td>
+<td>12.7</td>
+<td>11.9</td>
+<td>3.4</td>
+<td>15.0</td>
+<td>5/5 ok</td>
+</tr>
+<tr>
+<td>20</td>
+<td>3.2</td>
+<td>4.0</td>
+<td>2.0</td>
+<td>33.0</td>
+<td>5/5 ok</td>
+</tr>
+<tr>
+<td>30</td>
+<td>1.25</td>
+<td>1.20</td>
+<td>0.19</td>
+<td>87.2</td>
+<td>5/5 ok</td>
+</tr>
+</tbody>
+</table>
+<p>Throughput = file size / sender elapsed time, excluding FIN teardown.
+Retransmits count <code>FILE_HDR</code> and <code>IS_BLAST_OVER</code> resends.
+(<code>results/results.csv</code>, <code>results/results_avg.csv</code>)</p>
+<ul>
+<li>At 0 % loss a 12 MiB file takes ~0.08 s (~160 MB/s loopback): one
+  query round per blast, near-zero protocol overhead.</li>
+<li>Throughput falls roughly exponentially with loss. Each lost query or
+  answer costs a 50–400 ms timeout, huge versus the ~7 ms a 1000-packet
+  blast takes, so recovery waiting, not bandwidth, dominates at high
+  loss.</li>
+<li>A query round succeeds only if <em>both</em> directions survive, p = (1−p)²
+  ≈ 49 % at 30 % loss; retransmits therefore grow faster than linearly
+  (0.2 → 3.2 → 15 → 33 → 87).</li>
+<li>Low-loss variance is large (one lost control packet decides a ~0.1 s
+  transfer's fate); medians are more representative, though 5 runs is a
+  small sample.</li>
+<li>Negotiation check: M = 10000 proposed → granted 3640 (1024 B records)
+  / 10000 (256 B) at <code>rmem_max</code> = 7.5 MB.</li>
+</ul>
+<h3>5.1 Two machines</h3>
+<p>Laptop (sender) → Raspberry Pi (receiver, aarch64, <code>rmem_max</code> =
+212,992), Wi-Fi, ~12 ms ping, 12 MiB file, 512 B records, M = 2000
+proposed, loss on both sides, 3 runs/row, one direction only
+(<code>results/lan_results.csv</code>).
+All 12 files SHA-256-identical.</p>
+<table>
+<thead>
+<tr>
+<th>loss</th>
+<th>M used</th>
+<th>median MB/s</th>
+<th>range MB/s</th>
+<th>mean retransmits</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0 %</td>
+<td>368 (granted)</td>
+<td>7.02</td>
+<td>6.90–7.15</td>
+<td>0.0</td>
+</tr>
+<tr>
+<td>5 %</td>
+<td>368 (granted)</td>
+<td>3.94</td>
+<td>3.84–4.18</td>
+<td>16.7</td>
+</tr>
+<tr>
+<td>10 %</td>
+<td>368 (granted)</td>
+<td>2.38</td>
+<td>1.94–2.69</td>
+<td>46.0</td>
+</tr>
+<tr>
+<td>0 %</td>
+<td>2000 (forced)</td>
+<td>7.35</td>
+<td>6.10–8.76</td>
+<td>14.7</td>
+</tr>
+</tbody>
+</table>
+<p>The receiver granted M = 368, matching its buffer estimate. Forcing
+M = 2000 lost no data, only repeated queries, so the negotiated limit
+was conservative on this link; it also suggests the 50 ms first timeout
+is short for large blasts at ~12 ms RTT.</p>
+<h2>6. Limitations and future work</h2>
+<ul>
+<li><strong>Adaptive M / RTT-aware timeout:</strong> the buffer-size estimate was
+  conservative on the Pi; M and the query timeout could adapt to
+  observed loss and RTT instead of being fixed at setup.</li>
+<li><strong>FIN acknowledgement</strong> is outside the specified packet set; the
+  5× FIN burst is a workaround.</li>
+<li><strong>32-bit <code>file_size</code></strong> caps files at 4 GiB.</li>
+<li><strong>More LAN data:</strong> one direction, 3 runs/point, two M values, more
+  runs and both directions would strengthen the real-link curve.</li>
+</ul>
+<h2>7. Team roles</h2>
+<ul>
+<li><strong>A — Sender</strong> (<code>src/sender.c</code>, <code>src/reader.c</code>): setup + M
+  negotiation, reader thread and 2M-record buffer, packet builder,
+  blast recovery loop with query sequencing/backoff, FIN disconnect.</li>
+<li><strong>B — Receiver</strong> (<code>src/receiver.c</code>, <code>src/writer.c</code>): file creation,
+  M grant, bitmap tracking, writer thread and queue, REC_MISS
+  generation (≤128 ranges), peer locking, FIN completeness check,
+  idle abort, linger.</li>
+<li><strong>C — Garbler/tests/report</strong> (<code>src/garbler.c</code>, <code>src/stats.c</code>,
+  <code>scripts/</code>): loss/bit-flip injection in <code>net_send()</code>, statistics,
+  loss sweep → <code>results/</code>, correctness matrix, graph, this report.</li>
+</ul>
+<p>Shared: <code>src/proto.*</code> (wire format), <code>src/net.*</code> (sockets + checksum),
+<code>Makefile</code>, <code>README.md</code>.</p>
+<h2>Appendix A. Pseudocode</h2>
+<pre><code>Sender
+------
+repeat up to 10 times:
+    send FILE_HDR(file_size, record_size, name, M)
+    if FILE_HDR_ACK(granted M) arrives within 1 s:
+        M = granted; break
+else abort
+
+for each blast [first .. last] of at most M records:
+    for r in first .. last:
+        builder.add(r, buffer.get(r))
+    builder.flush()                       // may flush early
+
+    wait = 50 ms; silent = 0; q = 0
+    loop:
+        q = q + 1
+        send IS_BLAST_OVER(first, last, q)
+        if matching REC_MISS(q) arrives within wait:
+            if list is empty: break       // blast delivered
+            for each (s, e) in list, r in s..e:
+                builder.add(r, buffer.get(r))
+            builder.flush(); wait = 50 ms; silent = 0
+        else:
+            silent = silent + 1
+            if silent == 20: abort
+            wait = min(2 * wait, 400 ms)
+
+stop clock; send FIN five times, 20 ms apart
+
+Packet builder
+--------------
+add(r, data):
+    new_segment = packet is empty OR r != last_record + 1
+    if records == 16 OR segments + new_segment &gt; 16
+       OR size_with(data) &gt; 1400 bytes:
+        flush(); new_segment = true
+    if new_segment: append segment (r, r)
+    else:           current_segment.end = r
+    append data; last_record = r
+
+Receiver
+--------
+on each datagram with a valid checksum:
+
+    FILE_HDR from the current peer, or when idle:
+        if same transfer already active: re-send ACK   // keep the data
+        else: open file; grant M; clear bitmap; start writer; send ACK(M)
+    ignore everything else not from the peer
+
+    DATA:
+        check every segment range and the length for each segment;
+        queue for writer; mark records in bitmap
+
+    IS_BLAST_OVER:
+        list = runs of zero bits in [first, last]      // at most 128
+        if last blast and list empty: drain writer first
+        send REC_MISS(list, same q)
+
+    FIN:
+        if every record is marked: go to LINGER, else ignore
+
+LINGER: keep answering queries until the linger period ends;
+        exit if sender is silent for 30 s during a transfer: abort with error
+
+Garbler (inside the single send function)
+-----------------------------------------
+net_send(packet):
+    if random() &lt; p: count a drop; return &quot;sent&quot;   // caller cannot tell
+    [or: flip bits with prob BLAST_CORRUPT]
+    add checksum; transmit
+</code></pre>
+</body></html>
