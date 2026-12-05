@@ -17,7 +17,12 @@
  *          out-of-order packets are tolerated because pwrite is
  *          idempotent and everything is keyed by record number.
  * Phase 3: on FIN, linger for linger_sec answering IS_BLAST_OVER,
- *          then exit.
+ *          then exit. Exit status is 0 only if every record arrived.
+ *
+ * Robustness: only the address that sent the first FILE_HDR is served;
+ * a duplicate FILE_HDR for the transfer in progress is just re-ACKed
+ * (never truncates the file); and if the sender goes silent for
+ * RX_IDLE_ABORT_SEC mid-transfer the receiver gives up.
  */
 #define _GNU_SOURCE
 #include "proto.h"
@@ -35,7 +40,7 @@
 #include <unistd.h>
 
 #define RECV_CAP (MAX_UDP_PAYLOAD + 64)
-#define IDLE_TIMEOUT_MS 10000
+#define POLL_MS 1000
 
 typedef struct {
     int       sock;
@@ -49,6 +54,8 @@ typedef struct {
     uint32_t  total;        /* total records in file */
     uint8_t  *bitmap;       /* 1 bit per record: received? */
     int       active;
+    uint32_t  m_param;      /* M echoed in FILE_HDR_ACK */
+    uint32_t  nrecv;        /* distinct records received so far */
 } rx_ctx;
 
 static int bitmap_get(const rx_ctx *c, uint32_t rec) {
@@ -56,14 +63,23 @@ static int bitmap_get(const rx_ctx *c, uint32_t rec) {
 }
 
 static void bitmap_set(rx_ctx *c, uint32_t rec) {
-    c->bitmap[rec >> 3] |= (uint8_t)(1u << (rec & 7));
+    uint8_t bit = (uint8_t)(1u << (rec & 7));
+    if (!(c->bitmap[rec >> 3] & bit)) { c->bitmap[rec >> 3] |= bit; c->nrecv++; }
 }
+
+static int same_peer(const rx_ctx *c, const struct sockaddr_in *a) {
+    return c->have_peer && a->sin_addr.s_addr == c->peer.sin_addr.s_addr &&
+           a->sin_port == c->peer.sin_port;
+}
+
+static void send_ack(rx_ctx *c);
 
 static void rx_close_file(rx_ctx *c) {
     if (c->file_fd >= 0) { close(c->file_fd); c->file_fd = -1; }
     free(c->bitmap);
     c->bitmap = NULL;
     c->active = 0;
+    c->nrecv = 0;
 }
 
 static int send_pkt(rx_ctx *c, const void *buf, size_t len) {
@@ -83,19 +99,45 @@ static const char *safe_name(const char *name) {
     return name;
 }
 
-/* Handle FILE_HDR: (re)create the output file and bitmap, then ACK. */
+static void send_ack(rx_ctx *c) {
+    pkt_hdr_t ack;
+    memset(&ack, 0, sizeof(ack));
+    ack.type        = PKT_FILE_HDR_ACK;
+    ack.record_size = c->record_size;
+    ack.file_size   = c->file_size;
+    ack.param       = c->m_param;
+    hdr_swap(&ack);
+    send_pkt(c, &ack, PKT_HDR_SIZE);
+}
+
+/* Handle FILE_HDR: create the output file and bitmap, then ACK. A
+ * duplicate of the header for the transfer already in progress (lost
+ * ACK, delayed copy) only re-ACKs and never touches the file. */
 static int handle_file_hdr(rx_ctx *c, const uint8_t *buf, ssize_t len) {
     if (len < (ssize_t)(PKT_HDR_SIZE + 1)) return -1;
     pkt_hdr_t h;
     memcpy(&h, buf, PKT_HDR_SIZE);
+    hdr_swap(&h);
     if (!valid_record_size(h.record_size)) {
         fprintf(stderr, "receiver: bad record_size %u\n", h.record_size);
+        return -1;
+    }
+    /* filename must be NUL-terminated inside the datagram */
+    if (!memchr(buf + PKT_HDR_SIZE, '\0', (size_t)len - PKT_HDR_SIZE)) {
+        fprintf(stderr, "receiver: unterminated filename in FILE_HDR\n");
         return -1;
     }
     const char *name = safe_name((const char *)buf + PKT_HDR_SIZE);
     if (!name) {
         fprintf(stderr, "receiver: bad filename in FILE_HDR\n");
         return -1;
+    }
+
+    if (c->active && h.file_size == c->file_size &&
+        h.record_size == c->record_size && h.param == c->m_param &&
+        !strcmp(name, c->path)) {
+        send_ack(c);                       /* duplicate: keep the data */
+        return 0;
     }
 
     rx_close_file(c);
@@ -108,6 +150,7 @@ static int handle_file_hdr(rx_ctx *c, const uint8_t *buf, ssize_t len) {
     snprintf(c->path, sizeof(c->path), "%s", name);
     c->file_size    = h.file_size;
     c->record_size  = h.record_size;
+    c->m_param      = h.param;
     c->total        = total_records(h.file_size, h.record_size);
     size_t bmp_bytes = ((size_t)c->total + 7) / 8;
     c->bitmap = bmp_bytes ? calloc(bmp_bytes, 1) : NULL;
@@ -117,18 +160,10 @@ static int handle_file_hdr(rx_ctx *c, const uint8_t *buf, ssize_t len) {
         return -1;
     }
     c->active = 1;
-    g_stats.data_bytes = h.file_size;
     fprintf(stderr, "receiver: FILE_HDR '%s' size=%u rec=%u M=%u\n",
             name, h.file_size, h.record_size, h.param);
-
-    /* FILE_HDR_ACK echoes the negotiated parameters */
-    pkt_hdr_t ack;
-    memset(&ack, 0, sizeof(ack));
-    ack.type        = PKT_FILE_HDR_ACK;
-    ack.record_size = h.record_size;
-    ack.file_size   = h.file_size;
-    ack.param       = h.param;
-    return send_pkt(c, &ack, PKT_HDR_SIZE);
+    send_ack(c);
+    return 0;
 }
 
 /* Handle a DATA packet: pwrite() each segment at its record offset
@@ -137,13 +172,18 @@ static int handle_data(rx_ctx *c, const uint8_t *buf, ssize_t len) {
     if (!c->active) return 0;               /* no file open yet: ignore */
     pkt_hdr_t h;
     memcpy(&h, buf, PKT_HDR_SIZE);
+    hdr_swap(&h);
     if (h.record_size != c->record_size || h.file_size != c->file_size)
         return 0;                           /* not part of this transfer */
     if (h.nseg == 0 || h.nseg > MAX_SEGMENTS) return 0;
     uint32_t off = pkt_body_off(&h);
     if ((uint64_t)off > (uint64_t)len) return 0;
 
-    const seg_t *segs = (const seg_t *)(buf + PKT_HDR_SIZE);
+    seg_t segs[MAX_SEGMENTS];
+    for (int i = 0; i < h.nseg; i++) {
+        memcpy(&segs[i], buf + PKT_HDR_SIZE + (size_t)i * SEG_SIZE, SEG_SIZE);
+        seg_swap(&segs[i]);
+    }
 
     /* validate every segment before touching disk */
     uint64_t need = 0;
@@ -177,20 +217,19 @@ static int handle_data(rx_ctx *c, const uint8_t *buf, ssize_t len) {
 }
 
 /* Build and send REC_MISS for blast [q->blast_start, q->blast_end].
- * Reports up to MAX_SEGMENTS missing ranges; if more remain, the next
+ * Reports up to MAX_REC_MISS_SEGMENTS missing ranges; if more remain, the next
  * IS_BLAST_OVER round reports the rest (the loop converges). */
 static int send_rec_miss(rx_ctx *c, const pkt_hdr_t *q) {
     uint8_t buf[PKT_HDR_SIZE + MAX_REC_MISS_SEGMENTS * SEG_SIZE];
-    pkt_hdr_t *h = (pkt_hdr_t *)buf;
-    memset(h, 0, sizeof(*h));
-    h->type        = PKT_REC_MISS;
-    h->record_size = c->record_size;
-    h->file_size   = c->file_size;
-    h->blast_start = q->blast_start;
-    h->blast_end   = q->blast_end;
-    h->param       = q->param;   /* echo query sequence number */
+    pkt_hdr_t h;
+    memset(&h, 0, sizeof(h));
+    h.type        = PKT_REC_MISS;
+    h.record_size = c->record_size;
+    h.file_size   = c->file_size;
+    h.blast_start = q->blast_start;
+    h.blast_end   = q->blast_end;
+    h.param       = q->param;   /* echo query sequence number */
 
-    seg_t *segs = (seg_t *)(buf + PKT_HDR_SIZE);
     uint8_t nseg = 0;
 
     if (c->active && c->total > 0) {
@@ -201,15 +240,61 @@ static int send_rec_miss(rx_ctx *c, const pkt_hdr_t *q) {
             uint32_t run_end = r;
             while (run_end + 1 <= hi && !bitmap_get(c, run_end + 1))
                 run_end++;
-            segs[nseg].st  = r;
-            segs[nseg].end = run_end;
+            seg_t sg = { r, run_end };
+            seg_swap(&sg);
+            memcpy(buf + PKT_HDR_SIZE + (size_t)nseg * SEG_SIZE, &sg, SEG_SIZE);
             nseg++;
             r = run_end;
         }
     }
-    h->nseg = nseg;
+    h.nseg = nseg;
+    hdr_swap(&h);
+    memcpy(buf, &h, PKT_HDR_SIZE);
     size_t len = PKT_HDR_SIZE + (size_t)nseg * SEG_SIZE;
     return send_pkt(c, buf, len);
+}
+
+/* Dispatch one received datagram. Returns 1 when a valid FIN for a
+ * fully received file arrives. */
+static int dispatch(rx_ctx *c, const uint8_t *buf, ssize_t len,
+                    const struct sockaddr_in *src) {
+    if (len < (ssize_t)PKT_HDR_SIZE) return 0;
+    pkt_hdr_t h;
+    memcpy(&h, buf, PKT_HDR_SIZE);
+    hdr_swap(&h);
+
+    if (h.type == PKT_FILE_HDR) {
+        if (c->active && !same_peer(c, src)) return 0;   /* busy: ignore */
+        struct sockaddr_in prev = c->peer;
+        int had = c->have_peer;
+        c->peer = *src;
+        c->have_peer = 1;
+        if (handle_file_hdr(c, buf, len) != 0 && !c->active) {
+            c->peer = prev;                  /* rejected: forget sender */
+            c->have_peer = had;
+        }
+        return 0;
+    }
+    if (!c->active || !same_peer(c, src)) return 0;      /* stranger */
+
+    switch (h.type) {
+    case PKT_DATA:
+        if (handle_data(c, buf, len) != 0)
+            fprintf(stderr, "receiver: DATA handling failed\n");
+        break;
+    case PKT_IS_BLAST_OVER:
+        /* answered identically during Phase 2 and the FIN linger */
+        send_rec_miss(c, &h);
+        break;
+    case PKT_FIN:
+        if (c->nrecv >= c->total) return 1;
+        fprintf(stderr, "receiver: ignoring FIN, only %u/%u records "
+                        "received\n", c->nrecv, c->total);
+        break;
+    default:
+        break;                               /* ACK / REC_MISS: not for us */
+    }
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -217,8 +302,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s <port> [linger_sec] [loss]\n", argv[0]);
         return 1;
     }
-    uint16_t port = (uint16_t)atoi(argv[1]);
+    long port_l = atol(argv[1]);
+    if (port_l < 1 || port_l > 65535) {
+        fprintf(stderr, "receiver: bad port %s\n", argv[1]);
+        return 1;
+    }
+    uint16_t port = (uint16_t)port_l;
     int linger_sec = argc > 2 ? atoi(argv[2]) : DEFAULT_LINGER_SEC;
+    if (linger_sec < 0) linger_sec = 0;
     double loss = argc > 3 ? atof(argv[3]) : -1.0;
     garbler_init(loss);
 
@@ -236,75 +327,58 @@ int main(int argc, char **argv) {
     fprintf(stderr, "receiver: listening on UDP port %u\n", port);
 
     double t0 = blast_now_sec();
+    double last_rx = t0;
     uint8_t buf[RECV_CAP];
-    int done = 0;
+    int fin = 0, aborted = 0;
+    struct sockaddr_in src;
+    socklen_t slen = sizeof(src);
 
-    while (!done) {
-        ssize_t len = net_recv(c.sock, buf, sizeof(buf), IDLE_TIMEOUT_MS,
-                               &c.peer, &c.peer_len);
-        if (len > 0) c.have_peer = 1;
-        if (len <= 0) continue;               /* idle: keep waiting */
-        if (len < (ssize_t)PKT_HDR_SIZE) continue;
-
-        pkt_hdr_t h;
-        memcpy(&h, buf, PKT_HDR_SIZE);
-
-        switch (h.type) {
-        case PKT_FILE_HDR:
-            handle_file_hdr(&c, buf, len);
+    while (!fin) {
+        ssize_t len = net_recv(c.sock, buf, sizeof(buf), POLL_MS, &src, &slen);
+        if (len < 0 && errno != EINTR && errno != ECONNREFUSED) {
+            fprintf(stderr, "receiver: recv error: %s\n", strerror(errno));
+            aborted = 1;
             break;
-
-        case PKT_DATA:
-            if (handle_data(&c, buf, len) != 0) {
-                fprintf(stderr, "receiver: DATA handling failed\n");
-            }
-            break;
-
-        case PKT_IS_BLAST_OVER:
-            /* answered identically during Phase 2 and the FIN linger */
-            send_rec_miss(&c, &h);
-            break;
-
-        case PKT_FIN:
-            done = 1;
-            break;
-
-        default:
-            break;                             /* FILE_HDR_ACK, REC_MISS: ignore */
         }
+        if (len <= 0) {
+            /* before any sender shows up we wait forever; once a transfer
+             * is under way a silent sender is a dead sender */
+            if (c.active && blast_now_sec() - last_rx > RX_IDLE_ABORT_SEC) {
+                fprintf(stderr, "receiver: sender silent for %ds, aborting\n",
+                        RX_IDLE_ABORT_SEC);
+                aborted = 1;
+                break;
+            }
+            continue;
+        }
+        if (c.active && same_peer(&c, &src)) last_rx = blast_now_sec();
+        fin = dispatch(&c, buf, len, &src);
     }
 
     /* ---------- Phase 3: linger, answering IS_BLAST_OVER retransmits -- */
-    fprintf(stderr, "receiver: FIN received, lingering %ds\n", linger_sec);
-    double deadline = blast_now_sec() + linger_sec;
-    while (blast_now_sec() < deadline) {
-        int rem = (int)((deadline - blast_now_sec()) * 1000.0);
-        if (rem <= 0) break;
-        ssize_t len = net_recv(c.sock, buf, sizeof(buf), rem,
-                               &c.peer, &c.peer_len);
-        if (len > 0) c.have_peer = 1;
-        if (len <= 0) break;
-        if (len < (ssize_t)PKT_HDR_SIZE) continue;
-        pkt_hdr_t h;
-        memcpy(&h, buf, PKT_HDR_SIZE);
-        switch (h.type) {
-        case PKT_IS_BLAST_OVER:
-            send_rec_miss(&c, &h);
-            break;
-        case PKT_DATA:
-            handle_data(&c, buf, len);
-            break;
-        case PKT_FILE_HDR:
-            handle_file_hdr(&c, buf, len);   /* stray duplicate setup */
-            break;
-        default:
-            break;
+    if (fin) {
+        fprintf(stderr, "receiver: FIN received, lingering %ds\n", linger_sec);
+        double deadline = blast_now_sec() + linger_sec;
+        for (;;) {
+            int rem = (int)((deadline - blast_now_sec()) * 1000.0);
+            if (rem <= 0) break;
+            ssize_t len = net_recv(c.sock, buf, sizeof(buf), rem, &src, &slen);
+            if (len == 0) break;
+            if (len < 0) {
+                if (errno == EINTR || errno == ECONNREFUSED) continue;
+                break;
+            }
+            dispatch(&c, buf, len, &src);    /* a repeated FIN is harmless */
         }
     }
 
+    int complete = c.active && c.nrecv >= c.total;
+    if (!complete)
+        fprintf(stderr, "receiver: transfer INCOMPLETE (%u/%u records)\n",
+                c.nrecv, c.total);
     rx_close_file(&c);
     close(c.sock);
     double elapsed = blast_now_sec() - t0;
     stats_report("receiver", elapsed, c.file_size);
-    return 0;
+    return (complete && !aborted) ? 0 : 1;
 }
