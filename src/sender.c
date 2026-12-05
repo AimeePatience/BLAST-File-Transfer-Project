@@ -11,7 +11,8 @@
  * Phase 2: blasts of <= M records; each packet carries up to 16 records
  *          in up to 16 segments; IS_BLAST_OVER -> REC_MISS loop until
  *          the missing list is empty.
- * Phase 3: FIN, then stats report.
+ * Phase 3: FIN (repeated, since there is no FIN ack), then stats report.
+ *          The reported elapsed time covers phases 1-2 only.
  */
 #define _GNU_SOURCE
 #include "proto.h"
@@ -70,10 +71,15 @@ static int b_flush(builder_t *b) {
     if (b->nrec == 0) return 0;
     pkt_hdr_t h = b->h;
     h.nseg = (uint8_t)b->nseg;
+    hdr_swap(&h);
     size_t off = PKT_HDR_SIZE;
     memcpy(b->pkt, &h, PKT_HDR_SIZE);
-    memcpy(b->pkt + off, b->segs, (size_t)b->nseg * SEG_SIZE);
-    off += (size_t)b->nseg * SEG_SIZE;
+    for (int i = 0; i < b->nseg; i++) {
+        seg_t sg = b->segs[i];
+        seg_swap(&sg);
+        memcpy(b->pkt + off, &sg, SEG_SIZE);
+        off += SEG_SIZE;
+    }
     memcpy(b->pkt + off, b->stage, b->slen);
     off += b->slen;
     ssize_t r = net_send(b->net_fd, b->pkt, off, NULL);
@@ -144,9 +150,7 @@ static int wait_type(int fd, uint8_t want, uint8_t *buf, size_t cap,
         ssize_t r = net_recv(fd, buf, cap, rem, NULL, NULL);
         if (r <= 0) return 0;
         if (r >= (ssize_t)PKT_HDR_SIZE) {
-            pkt_hdr_t h;
-            memcpy(&h, buf, PKT_HDR_SIZE);
-            if (h.type == want) return 1;
+            if (buf[0] == want) return 1;
         }
     }
 }
@@ -167,9 +171,11 @@ static int wait_rec_miss(int fd, uint32_t bstart, uint32_t bend,
         if (r >= (ssize_t)PKT_HDR_SIZE) {
             pkt_hdr_t h;
             memcpy(&h, buf, PKT_HDR_SIZE);
+            hdr_swap(&h);
+            /* the segment list must fit inside the datagram */
             if (h.type == PKT_REC_MISS &&
                 h.blast_start == bstart && h.blast_end == bend &&
-                h.param == qseq) {
+                h.param == qseq && pkt_body_off(&h) <= (uint32_t)r) {
                 *miss_len = r;
                 return 1;
             }
@@ -179,7 +185,9 @@ static int wait_rec_miss(int fd, uint32_t bstart, uint32_t bend,
 
 static int send_file_hdr(int fd, const pkt_hdr_t *h, const char *name) {
     uint8_t buf[512];
-    memcpy(buf, h, PKT_HDR_SIZE);
+    pkt_hdr_t w = *h;
+    hdr_swap(&w);
+    memcpy(buf, &w, PKT_HDR_SIZE);
     strncpy((char *)buf + PKT_HDR_SIZE, name, MAX_FILENAME - 1);
     buf[PKT_HDR_SIZE + MAX_FILENAME - 1] = '\0';
     size_t len = PKT_HDR_SIZE + strlen((char *)buf + PKT_HDR_SIZE) + 1;
@@ -187,7 +195,9 @@ static int send_file_hdr(int fd, const pkt_hdr_t *h, const char *name) {
 }
 
 static int send_control(int fd, const pkt_hdr_t *h) {
-    ssize_t r = net_send(fd, h, PKT_HDR_SIZE, NULL);
+    pkt_hdr_t w = *h;
+    hdr_swap(&w);
+    ssize_t r = net_send(fd, &w, PKT_HDR_SIZE, NULL);
     return r == (ssize_t)PKT_HDR_SIZE ? 0 : -1;
 }
 
@@ -200,9 +210,14 @@ int main(int argc, char **argv) {
     if (argc < 4) { usage(argv[0]); return 1; }
     const char *path = argv[1];
     const char *host = argv[2];
-    uint16_t port = (uint16_t)atoi(argv[3]);
-    uint16_t record_size = argc > 4 ? (uint16_t)atoi(argv[4])
-                                    : DEFAULT_RECORD_SIZE;
+    long port_l = atol(argv[3]);
+    if (port_l < 1 || port_l > 65535) {
+        fprintf(stderr, "sender: bad port %s\n", argv[3]);
+        return 1;
+    }
+    uint16_t port = (uint16_t)port_l;
+    long rs_l = argc > 4 ? atol(argv[4]) : DEFAULT_RECORD_SIZE;
+    uint16_t record_size = (rs_l > 0 && rs_l <= 65535) ? (uint16_t)rs_l : 0;
     uint32_t M = argc > 5 ? (uint32_t)strtoul(argv[5], NULL, 10) : DEFAULT_M;
     double loss = argc > 6 ? atof(argv[6]) : -1.0;
 
@@ -230,6 +245,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "sender: cannot stat %s: %s\n", path, strerror(errno));
         return 1;
     }
+    if ((uint64_t)st.st_size > UINT32_MAX) {
+        fprintf(stderr, "sender: %s is larger than 4 GiB, which the 32-bit "
+                        "file_size field cannot describe\n", path);
+        return 1;
+    }
     uint32_t file_size = (uint32_t)st.st_size;
     int file_fd = open(path, O_RDONLY);
     if (file_fd < 0) {
@@ -240,6 +260,7 @@ int main(int argc, char **argv) {
     int net_fd = udp_socket();
     if (net_fd < 0 || udp_connect_host(net_fd, host, port) != 0) {
         fprintf(stderr, "sender: cannot reach %s:%u\n", host, port);
+        close(file_fd);
         return 1;
     }
 
@@ -259,6 +280,7 @@ int main(int argc, char **argv) {
         if (i > 0) g_stats.retransmits++;
         if (send_file_hdr(net_fd, &fh, base) != 0) {
             fprintf(stderr, "sender: FILE_HDR send failed\n");
+            close(file_fd); close(net_fd);
             return 1;
         }
         acked = wait_type(net_fd, PKT_FILE_HDR_ACK, rbuf,
@@ -266,6 +288,7 @@ int main(int argc, char **argv) {
     }
     if (!acked) {
         fprintf(stderr, "sender: FILE_HDR_ACK timeout, aborting\n");
+        close(file_fd); close(net_fd);
         return 1;
     }
     fprintf(stderr, "sender: connection setup OK (M=%u, rec=%u, "
@@ -297,6 +320,7 @@ int main(int argc, char **argv) {
          * query so stale REC_MISS answers are ignored. */
         int done = 0;
         int timeouts = 0;
+        int wait_ms = BLAST_OVER_TIMEOUT_MS;   /* backs off on silence */
         uint32_t qseq = 0;
         while (!done && !failed) {
             pkt_hdr_t q;
@@ -311,16 +335,20 @@ int main(int argc, char **argv) {
 
             ssize_t mlen = 0;
             if (wait_rec_miss(net_fd, bstart, bend, qseq, rbuf,
-                              sizeof(rbuf), BLAST_OVER_TIMEOUT_MS,
-                              &mlen)) {
+                              sizeof(rbuf), wait_ms, &mlen)) {
                 timeouts = 0;
+                wait_ms = BLAST_OVER_TIMEOUT_MS;
                 pkt_hdr_t mh;
                 memcpy(&mh, rbuf, PKT_HDR_SIZE);
+                hdr_swap(&mh);
                 if (mh.nseg == 0) { done = 1; break; }
                 /* resend the missing ranges */
-                const seg_t *segs = (const seg_t *)(rbuf + PKT_HDR_SIZE);
                 for (uint16_t i = 0; i < mh.nseg && !failed; i++) {
-                    uint32_t s = segs[i].st, e = segs[i].end;
+                    seg_t sg;
+                    memcpy(&sg, rbuf + PKT_HDR_SIZE + (size_t)i * SEG_SIZE,
+                           SEG_SIZE);
+                    seg_swap(&sg);
+                    uint32_t s = sg.st, e = sg.end;
                     if (s > e || e >= total) continue;
                     for (uint32_t r = s; r <= e; r++) {
                         if (read_record(file_fd, r, record_size, tmp) != 0) {
@@ -334,7 +362,12 @@ int main(int argc, char **argv) {
                 /* REC_MISS (or the IS_BLAST_OVER itself) was lost:
                  * retransmit the query. */
                 g_stats.retransmits++;
-                if (++timeouts >= MAX_RETRIES) {
+                if (wait_ms < BLAST_OVER_TIMEOUT_MAX) {
+                    wait_ms *= 2;
+                    if (wait_ms > BLAST_OVER_TIMEOUT_MAX)
+                        wait_ms = BLAST_OVER_TIMEOUT_MAX;
+                }
+                if (++timeouts >= MAX_QUERY_RETRIES) {
                     fprintf(stderr, "sender: IS_BLAST_OVER timeout x%d\n",
                             timeouts);
                     failed = 1;
@@ -347,6 +380,10 @@ int main(int argc, char **argv) {
     }
     fprintf(stderr, "\n");
 
+    /* Throughput is measured before the FIN burst so fixed teardown
+     * delay does not pollute the numbers. */
+    double elapsed = blast_now_sec() - t0;
+
     /* ---------- Phase 3: disconnect ---------- */
     if (!failed) {
         pkt_hdr_t fin;
@@ -354,14 +391,13 @@ int main(int argc, char **argv) {
         fin.type        = PKT_FIN;
         fin.record_size = record_size;
         fin.file_size   = file_size;
-        /* send FIN a few times in case the garbler drops it */
-        for (int i = 0; i < 3; i++) {
+        /* no FIN ack exists, so repeat it in case the garbler drops it */
+        for (int i = 0; i < FIN_REPEATS; i++) {
             send_control(net_fd, &fin);
-            usleep(200 * 1000);
+            usleep(FIN_GAP_MS * 1000);
         }
     }
 
-    double elapsed = blast_now_sec() - t0;
     stats_report("sender", elapsed, file_size);
 
     close(file_fd);
