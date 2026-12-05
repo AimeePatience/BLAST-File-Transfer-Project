@@ -5,7 +5,7 @@ BUILD   = build
 
 COMMON  = proto net garbler stats
 SENDER_OBJS   = $(addprefix $(BUILD)/,sender.o reader.o $(COMMON:=.o))
-RECEIVER_OBJS = $(addprefix $(BUILD)/,receiver.o $(COMMON:=.o))
+RECEIVER_OBJS = $(addprefix $(BUILD)/,receiver.o writer.o $(COMMON:=.o))
 
 all: sender receiver
 
