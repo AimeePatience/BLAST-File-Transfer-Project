@@ -30,6 +30,8 @@
                                          so it can report more ranges per
                                          round than a DATA packet */
 #define MAX_FILENAME            128
+#define M_MIN                   200   /* spec range for M */
+#define M_MAX                   10000
 #define MAX_UDP_PAYLOAD         1400  /* cap whole UDP payload ~MTU-safe */
 #define FILE_HDR_TIMEOUT_MS     1000
 #define BLAST_OVER_TIMEOUT_MS   50    /* first IS_BLAST_OVER timeout ... */
@@ -61,7 +63,9 @@ typedef struct {
     uint32_t file_size;      /* total file size in bytes */
     uint32_t blast_start;    /* first record index of blast (inclusive) */
     uint32_t blast_end;      /* last record index of blast (inclusive) */
-    uint32_t param;          /* M for FILE_HDR/ACK; query sequence number
+    uint32_t param;          /* FILE_HDR: M proposed by sender;
+                                FILE_HDR_ACK: M granted by receiver;
+                                query sequence number
                                 for IS_BLAST_OVER / REC_MISS */
     uint16_t flags;          /* unused, must be 0 */
     uint16_t checksum;       /* Internet checksum of the datagram */
