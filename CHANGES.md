@@ -33,6 +33,6 @@
 - Tests for both added; experiments re-run.
 
 ## Not verified
-- Loopback only: no two-host run.
-- Behaviour with a small `net.core.rmem_max` was not measured.
+- Two-machine test is small: laptop to Raspberry Pi only, 3 runs per setting
+  (`results/lan_results.csv`).
 - No formal, line-by-line review against the specification.

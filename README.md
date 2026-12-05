@@ -19,7 +19,7 @@ Shared: `src/proto.h`, `src/proto.c`, `src/net.c`, `src/net.h`, `src/diskdelay.h
 Makefile            builds ./sender and ./receiver (objects in build/)
 src/                C sources
 scripts/            edge_tests.sh, run_tests.sh, plot.py
-results/            results.csv, results_avg.csv, env.txt, throughput_vs_loss.png
+results/            loopback results, lan_results.csv (two machines), env.txt, graph
 REPORT.md           write-up
 ```
 

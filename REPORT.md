@@ -75,8 +75,8 @@ module.
 
 - Sender and receiver as separate processes on one Linux machine over
   loopback UDP/IPv4 (kernel 7.2.15, `net.core.rmem_max` = 7,500,000;
-  recorded in `results/env.txt`). All experiments are loopback only; no
-  two-host run was performed for this report.
+  recorded in `results/env.txt`). A smaller two-machine run is reported
+  in section 4.1.
 - Test file: 12 MiB of `/dev/urandom` data; record size 512 B; M = 2000
   records/blast; loss rates 0, 1, 2, 5, 10, 20, 30 %, **five runs each**
   (35 transfers).
@@ -141,8 +141,35 @@ Observations:
   disk is slowed with `BLAST_DISK_DELAY_US`.
 - Negotiation: with `rmem_max` = 7.5 MB, a proposal of M = 10000 is
   granted as 3640 for 1024-byte records and 10000 for 256-byte records.
-  With the common ~208 KB default the estimate would be about 200–920
-  records. That small-buffer case was not measured.
+  The ~208 KB default case was measured on a Raspberry Pi (section 4.1).
+
+### 4.1 Two machines
+
+Laptop (sender) to Raspberry Pi (receiver, aarch64, 4 cores,
+`rmem_max` = 212,992), both on Wi-Fi in different subnets of one
+network, ping about 12 ms. Same 12 MiB file, 512-byte records, M = 2000
+proposed, loss injected on both sides, **three runs** per row, one
+direction only. Raw data: `results/lan_results.csv`. All 12 received
+files had the same SHA-256 as the source.
+
+| loss | M used          | median MB/s | range MB/s | mean retransmits |
+|------|-----------------|-------------|------------|------------------|
+| 0 %  | 368 (granted)   | 7.02        | 6.90–7.15  | 0.0              |
+| 5 %  | 368 (granted)   | 3.94        | 3.84–4.18  | 16.7             |
+| 10 % | 368 (granted)   | 2.38        | 1.94–2.69  | 46.0             |
+| 0 %  | 2000 (forced)   | 7.35        | 6.10–8.76  | 14.7             |
+
+- The receiver granted M = 368 for a proposal of 2000, matching the
+  estimate from its buffer size.
+- Without injected loss the network limits throughput to about 7 MB/s,
+  far below loopback.
+- Forcing M = 2000 did **not** lose data: packet counts show only
+  repeated queries, no resent records. On this link the Pi emptied its
+  buffer fast enough, so the negotiated limit was conservative and
+  brought no measurable throughput gain.
+- Those repeated queries suggest the 50 ms first timeout is shorter than
+  the time a 2000-record blast takes to cross this link, so the answer
+  is still on its way when the sender asks again.
 
 ## 5. Possible future work
 
@@ -150,7 +177,8 @@ Observations:
 - A FIN acknowledgement (outside the specified packet set) to avoid
   repeating FIN.
 - A 64-bit file size field for files above 4 GiB.
-- Two-host measurements over a real network path.
+- More two-host runs, in both directions and with other values of M.
+- A query timeout that adapts to the measured round-trip time.
 
 ## 6. Team roles
 
