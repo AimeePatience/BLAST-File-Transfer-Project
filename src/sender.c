@@ -7,7 +7,12 @@
  *   loss        : optional garbler drop probability 0..1
  *                 (overrides BLAST_LOSS env var)
  *
- * Phase 1: FILE_HDR -> FILE_HDR_ACK  (timeout + retransmit)
+ * Phase 1: FILE_HDR -> FILE_HDR_ACK  (timeout + retransmit). FILE_HDR
+ *          proposes M; the ACK carries the M the receiver grants, which
+ *          may be smaller and is the one used.
+ *          A reader thread (reader.c) fills the transport buffer from
+ *          disk while this thread sends; a packet is sent with whatever
+ *          records are available rather than waiting for the disk.
  * Phase 2: blasts of <= M records; each packet carries up to 16 records
  *          in up to 16 segments; IS_BLAST_OVER -> REC_MISS loop until
  *          the missing list is empty.
@@ -18,6 +23,7 @@
 #include "proto.h"
 #include "net.h"
 #include "garbler.h"
+#include "reader.h"
 #include "stats.h"
 
 #include <errno.h>
@@ -36,7 +42,6 @@
 
 typedef struct {
     int       net_fd;             /* UDP socket for sending packets */
-    int       file_fd;            /* file to pread() records from */
     pkt_hdr_t h;                  /* header template for packets built */
     seg_t     segs[MAX_SEGMENTS]; /* segment list under construction */
     uint8_t   stage[STAGE_CAP];   /* record payload staging area */
@@ -47,12 +52,11 @@ typedef struct {
     uint32_t  cur_last;           /* last record index added */
 } builder_t;
 
-static void b_init(builder_t *b, int net_fd, int file_fd, uint8_t type,
+static void b_init(builder_t *b, int net_fd, uint8_t type,
                    uint32_t file_size, uint16_t record_size,
                    uint32_t blast_start, uint32_t blast_end) {
     memset(b, 0, sizeof(*b));
     b->net_fd  = net_fd;
-    b->file_fd = file_fd;
     b->h.type        = type;
     b->h.record_size = record_size;
     b->h.file_size   = file_size;
@@ -126,15 +130,19 @@ static int b_add(builder_t *b, uint32_t rec_idx, const uint8_t *data) {
     return 0;
 }
 
-/* Read record rec_idx from the file into out (record_size bytes,
- * zero-padded if the file tail is short). */
-static int read_record(int fd, uint32_t rec_idx, uint16_t rs, uint8_t *out) {
-    ssize_t n = pread(fd, out, rs, (off_t)rec_idx * rs);
-    if (n < 0) {
-        fprintf(stderr, "sender: pread failed: %s\n", strerror(errno));
-        return -1;
+/* Add records s..e from the transport buffer to the builder. If the
+ * disk has not delivered the next record yet, send what is already
+ * packed instead of holding it back. Returns 0/-1. */
+static int send_range(builder_t *b, reader_t *rd, uint32_t s, uint32_t e,
+                      uint64_t *early) {
+    for (uint32_t r = s; r <= e; r++) {
+        if (!reader_ready(rd, r) && b->nrec > 0) {
+            (*early)++;
+            if (b_flush(b) != 0) return -1;
+        }
+        const uint8_t *data = reader_get(rd, r);
+        if (!data || b_add(b, r, data) != 0) return -1;
     }
-    if (n < (ssize_t)rs) memset(out + n, 0, (size_t)rs - (size_t)n);
     return 0;
 }
 
@@ -225,8 +233,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "sender: record_size must be 256, 512 or 1024\n");
         return 1;
     }
-    if (M < 200) M = 200;
-    if (M > 10000) M = 10000;
+    if (M < M_MIN) M = M_MIN;
+    if (M > M_MAX) M = M_MAX;
     garbler_init(loss);
 
     /* basename only: never leak local path to the receiver */
@@ -276,6 +284,7 @@ int main(int argc, char **argv) {
     fh.param       = M;
 
     int acked = 0;
+    uint32_t granted = 0;
     for (int i = 0; i < MAX_RETRIES && !acked; i++) {
         if (i > 0) g_stats.retransmits++;
         if (send_file_hdr(net_fd, &fh, base) != 0) {
@@ -283,36 +292,48 @@ int main(int argc, char **argv) {
             close(file_fd); close(net_fd);
             return 1;
         }
-        acked = wait_type(net_fd, PKT_FILE_HDR_ACK, rbuf,
-                          sizeof(rbuf), FILE_HDR_TIMEOUT_MS);
+        if (wait_type(net_fd, PKT_FILE_HDR_ACK, rbuf,
+                      sizeof(rbuf), FILE_HDR_TIMEOUT_MS)) {
+            pkt_hdr_t ah;
+            memcpy(&ah, rbuf, PKT_HDR_SIZE);
+            hdr_swap(&ah);
+            /* the grant must be in range and no larger than proposed */
+            if (ah.record_size == record_size && ah.file_size == file_size &&
+                ah.param >= M_MIN && ah.param <= M) {
+                granted = ah.param;
+                acked = 1;
+            }
+        }
     }
     if (!acked) {
         fprintf(stderr, "sender: FILE_HDR_ACK timeout, aborting\n");
         close(file_fd); close(net_fd);
         return 1;
     }
-    fprintf(stderr, "sender: connection setup OK (M=%u, rec=%u, "
-                    "size=%u)\n", M, record_size, file_size);
+    fprintf(stderr, "sender: connection setup OK (M=%u, proposed %u, "
+                    "rec=%u, size=%u)\n", granted, M, record_size, file_size);
+    M = granted;
 
     /* ---------- Phase 2: blasts ---------- */
     uint32_t total = total_records(file_size, record_size);
     builder_t b;
-    uint8_t  tmp[REC_SIZE_MAX];
     int failed = 0;
+    uint64_t early = 0;     /* packets sent early because disk was behind */
+    /* room for the unacknowledged blast plus one blast of read-ahead */
+    reader_t *rd = reader_start(file_fd, record_size, total, 2 * M);
+    if (!rd) {
+        fprintf(stderr, "sender: cannot start disk reader\n");
+        close(file_fd); close(net_fd);
+        return 1;
+    }
 
     for (uint32_t bstart = 0; bstart < total && !failed; ) {
         uint32_t bend = bstart + M - 1;
         if (bend >= total) bend = total - 1;
 
         /* send the blast */
-        b_init(&b, net_fd, file_fd, PKT_DATA, file_size,
-               record_size, bstart, bend);
-        for (uint32_t r = bstart; r <= bend && !failed; r++) {
-            if (read_record(file_fd, r, record_size, tmp) != 0) {
-                failed = 1; break;
-            }
-            if (b_add(&b, r, tmp) != 0) failed = 1;
-        }
+        b_init(&b, net_fd, PKT_DATA, file_size, record_size, bstart, bend);
+        if (send_range(&b, rd, bstart, bend, &early) != 0) failed = 1;
         if (!failed && b_flush(&b) != 0) failed = 1;
         if (failed) break;
 
@@ -349,13 +370,9 @@ int main(int argc, char **argv) {
                            SEG_SIZE);
                     seg_swap(&sg);
                     uint32_t s = sg.st, e = sg.end;
-                    if (s > e || e >= total) continue;
-                    for (uint32_t r = s; r <= e; r++) {
-                        if (read_record(file_fd, r, record_size, tmp) != 0) {
-                            failed = 1; break;
-                        }
-                        if (b_add(&b, r, tmp) != 0) { failed = 1; break; }
-                    }
+                    /* only this blast is still held in the buffer */
+                    if (s > e || s < bstart || e > bend) continue;
+                    if (send_range(&b, rd, s, e, &early) != 0) failed = 1;
                 }
                 if (b_flush(&b) != 0) failed = 1;
             } else {
@@ -375,6 +392,7 @@ int main(int argc, char **argv) {
             }
         }
         bstart = bend + 1;
+        if (!failed) reader_release(rd, bstart);
         fprintf(stderr, "\rsender: %u/%u records blasted   ",
                 bstart < total ? bstart : total, total);
     }
@@ -398,6 +416,9 @@ int main(int argc, char **argv) {
         }
     }
 
+    reader_stop(rd);
+    fprintf(stderr, "sender: early_flushes=%llu\n",
+            (unsigned long long)early);
     stats_report("sender", elapsed, file_size);
 
     close(file_fd);

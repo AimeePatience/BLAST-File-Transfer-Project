@@ -1,10 +1,10 @@
 CC      = gcc
-CFLAGS  = -Wall -Wextra -O2 -std=c11 -Isrc -MMD -MP
-LDLIBS  =
+CFLAGS  = -Wall -Wextra -O2 -std=c11 -Isrc -MMD -MP -pthread
+LDLIBS  = -pthread
 BUILD   = build
 
 COMMON  = proto net garbler stats
-SENDER_OBJS   = $(addprefix $(BUILD)/,sender.o   $(COMMON:=.o))
+SENDER_OBJS   = $(addprefix $(BUILD)/,sender.o reader.o $(COMMON:=.o))
 RECEIVER_OBJS = $(addprefix $(BUILD)/,receiver.o $(COMMON:=.o))
 
 all: sender receiver
