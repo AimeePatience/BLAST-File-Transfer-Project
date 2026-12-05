@@ -51,10 +51,21 @@ module.
   loss is detected implicitly by the blast-end query — only missing
   record ranges are resent. The garbler drops UDP payloads with
   probability p on both peers, covering data and control packets.
-- **I/O**: the sender reads records with `pread()` while packing and the
-  receiver writes with `pwrite()` on arrival. Both are ordinary blocking
-  calls; the protocol does not depend on any ordering between disk and
-  network activity, because everything is keyed by record number.
+- **Asynchronous I/O**: on the sender a reader thread (`reader.c`)
+  fills a ring of 2M records: the unacknowledged blast, kept for
+  retransmission from memory, plus one blast of read-ahead. The network
+  thread sends a partly filled packet rather than wait for the disk, so
+  packets carry a variable number of records. On the receiver a writer
+  thread (`writer.c`) drains a bounded queue of M segments with
+  `pwrite()`; if it fills, the network thread waits and any datagrams
+  the kernel drops are recovered by `REC_MISS`. The last blast is
+  confirmed only after the queue is written, so a disk error fails both
+  sides.
+- **M negotiation**: `FILE_HDR` proposes M and `FILE_HDR_ACK` returns the
+  granted value, `min(proposed, limit)` clamped to 200–10000. The limit
+  is `max_M`/`BLAST_MAX_M` if set, otherwise an estimate of how many
+  datagrams the socket receive buffer holds (buffer size / 2304 bytes)
+  times the records per datagram.
 - **Teardown**: there is no FIN acknowledgement in the protocol, so the
   sender sends `FIN` five times 20 ms apart. Elapsed time in the
   experiments is taken before this burst, so fixed teardown delay does
@@ -77,8 +88,10 @@ module.
   512, 513 and 3,000,001 B at record sizes 256/512/1024, M = 200, 777,
   2000, 10000, a 12 MiB file, 10 % and 30 % loss, 5–10 % bit
   corruption, rejected arguments, a sender with no receiver, a
-  duplicate `FILE_HDR` during a transfer, and a premature `FIN`.
-  All 31 cases pass.
+  duplicate `FILE_HDR` during a transfer, a premature `FIN`, M
+  negotiation, slow disks on both sides (with and without loss) and a
+  failing disk write. All 41 checks pass, also when built with
+  ThreadSanitizer and AddressSanitizer/UBSan.
 
 ## 4. Results
 
@@ -89,13 +102,13 @@ summary in `results/results_avg.csv`):
 
 | loss % | median MB/s | mean MB/s | std dev | mean retransmits | sha256 |
 |--------|-------------|-----------|---------|------------------|--------|
-| 0      | 152.0       | 148.9     | 7.5     | 0.0              | 5/5 ok |
-| 1      | 92.7        | 108.6     | 33.7    | 0.8              | 5/5 ok |
-| 2      | 62.7        | 75.0      | 39.6    | 2.0              | 5/5 ok |
-| 5      | 39.7        | 33.0      | 14.0    | 4.6              | 5/5 ok |
-| 10     | 14.8        | 15.8      | 5.3     | 9.2              | 5/5 ok |
-| 20     | 3.8         | 3.6       | 0.4     | 35.2             | 5/5 ok |
-| 30     | 0.83        | 0.83      | 0.14    | 97.0             | 5/5 ok |
+| 0      | 162.9       | 158.9     | 11.2    | 0.0              | 5/5 ok |
+| 1      | 119.4       | 121.1     | 25.0    | 0.2              | 5/5 ok |
+| 2      | 65.4        | 83.2      | 39.9    | 1.8              | 5/5 ok |
+| 5      | 63.5        | 55.3      | 26.9    | 3.2              | 5/5 ok |
+| 10     | 12.7        | 11.9      | 3.4     | 15.0             | 5/5 ok |
+| 20     | 3.2         | 4.0       | 2.0     | 33.0             | 5/5 ok |
+| 30     | 1.25        | 1.20      | 0.19    | 87.2             | 5/5 ok |
 
 Throughput is `file size / sender elapsed time` and excludes FIN
 teardown. Retransmits count `FILE_HDR` and `IS_BLAST_OVER`
@@ -103,11 +116,11 @@ retransmissions.
 
 Observations:
 
-- With no loss, a 12 MiB file transfers in about 0.08 s (~150 MB/s on
+- With no loss, a 12 MiB file transfers in about 0.08 s (~160 MB/s on
   loopback): the protocol itself adds almost no overhead, since each
   blast needs only one query/answer round.
 - Throughput falls steadily and roughly exponentially with loss
-  (about 150 → 40 → 15 → 3.8 → 0.8 MB/s at 0 / 5 / 10 / 20 / 30 %).
+  (median about 160 → 63 → 13 → 3.2 → 1.2 MB/s at 0 / 5 / 10 / 20 / 30 %).
   Each lost `IS_BLAST_OVER` or `REC_MISS` costs a timeout of 50–400 ms,
   which is huge compared with the ~7 ms it takes to blast 1000 packets
   on loopback, so recovery waiting dominates elapsed time at high loss.
@@ -115,19 +128,21 @@ Observations:
   survive, probability (1 − p)². At p = 0.3 that is about 49 %, so the
   expected number of rounds is about 2 per blast plus extra rounds for
   re-sent data that is itself lost. Mean retransmits therefore grow
-  *faster than linearly* with p (0.8 → 4.6 → 9.2 → 35 → 97 for
+  *faster than linearly* with p (0.2 → 3.2 → 15 → 33 → 87 for
   1 → 5 → 10 → 20 → 30 %), not linearly.
-- Variance at low loss is large (std dev 34 MB/s at 1 %): whether a
+- Variance at low loss is large (std dev 40 MB/s at 2 %): whether a
   single control packet is lost in a ~0.08 s transfer decides whether the
   run takes 0.08 s or 0.13+ s. Medians are more representative than
   means there, and 5 runs per point is still a small sample.
 - The garbler's counters match the configured rates, and all 35
   transfers were byte-identical.
-- Caveat: with the default `rmem_max` on many systems (~208 KB) the
-  socket buffer cannot hold a whole blast, so tail packets (including
-  the query) would be dropped by the kernel even at 0 % injected loss.
-  This was not measured here; on such systems use a smaller M or raise
-  `net.core.rmem_max`.
+- Buffering: on this machine the page cache is faster than the network
+  path, so a normal run sends no early packets; they appear when the
+  disk is slowed with `BLAST_DISK_DELAY_US`.
+- Negotiation: with `rmem_max` = 7.5 MB, a proposal of M = 10000 is
+  granted as 3640 for 1024-byte records and 10000 for 256-byte records.
+  With the common ~208 KB default the estimate would be about 200–920
+  records. That small-buffer case was not measured.
 
 ## 5. Possible future work
 
@@ -142,9 +157,10 @@ Observations:
 - **A — Sender** (`sender.c`): connection setup with FILE_HDR
   retransmission, blast construction with variable-size segments,
   IS_BLAST_OVER/REC_MISS recovery loop with query sequencing and
-  backoff, FIN disconnect.
+  backoff, FIN disconnect, disk-reader thread and buffer (`reader.c`).
 - **B — Receiver** (`receiver.c`): FILE_HDR handling and output-file
-  creation, bitmap-based reception tracking, `pwrite()` to disk,
+  creation, M negotiation, bitmap-based reception tracking, disk-writer
+  thread and queue (`writer.c`),
   REC_MISS generation (up to 128 ranges), peer locking, completeness
   check on FIN, idle abort, post-FIN linger.
 - **C — Garbler/tests/report** (`garbler.c`, `stats.c`,

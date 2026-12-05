@@ -50,6 +50,43 @@ transfer "$WORK/odd.bin" 256 500  BLAST_LOSS=0.30
 transfer "$WORK/odd.bin" 512 2000 BLAST_LOSS=0 BLAST_CORRUPT=0.05
 transfer "$WORK/odd.bin" 512 2000 BLAST_LOSS=0.10 BLAST_CORRUPT=0.10
 
+# check DESCRIPTION CONDITION...
+check() {
+    local what=$1; shift
+    if "$@"; then echo "PASS  $what"; else echo "FAIL  $what"; FAILS=$((FAILS+1)); fi
+}
+
+# --- M negotiation: the receiver's grant is what the sender uses ---
+transfer "$WORK/odd.bin" 512 2000 BLAST_MAX_M=300
+check "M reduced to the receiver's limit (300)" \
+    grep -q "M=300, proposed 2000" "$WORK/s.log"
+transfer "$WORK/odd.bin" 512 500 BLAST_MAX_M=5000
+check "M never exceeds the proposal (500)" \
+    grep -q "M=500, proposed 500" "$WORK/s.log"
+transfer "$WORK/odd.bin" 512 2000 BLAST_MAX_M=1
+check "grant never below the spec minimum (200)" \
+    grep -q "M=200, proposed 2000" "$WORK/s.log"
+
+# --- asynchronous buffering: slow disks on both sides, with loss ---
+head -c 400000 /dev/urandom > "$WORK/slow.bin"
+transfer "$WORK/slow.bin" 256 200 BLAST_DISK_DELAY_US=200
+check "slow disk: sender ships partial packets instead of waiting" \
+    grep -q "early_flushes=[1-9]" "$WORK/s.log"
+transfer "$WORK/slow.bin" 256 200 BLAST_DISK_DELAY_US=200 BLAST_LOSS=0.15
+
+# --- a failed disk write must fail BOTH sides ---
+mkdir -p "$WORK/full"; PORT=$((PORT+1))
+( cd "$WORK/full" && ulimit -f 100 && timeout 60 "$ROOT/receiver" $PORT 1 \
+    >"$WORK/r.log" 2>&1 ) &
+rp=$!
+sleep 0.2
+timeout 60 "$ROOT/sender" "$WORK/odd.bin" 127.0.0.1 $PORT 512 2000 \
+    >"$WORK/s.log" 2>&1
+src=$?
+wait $rp; rrc=$?
+check "write failure reported by receiver and sender" \
+    test $src -ne 0 -a $rrc -ne 0
+
 # --- invalid arguments are rejected cleanly ---
 "$ROOT/sender" "$WORK/odd.bin" 127.0.0.1 9 300 2>/dev/null \
     && { echo "FAIL  bad record size accepted"; FAILS=$((FAILS+1)); } \

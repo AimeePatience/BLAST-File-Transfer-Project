@@ -25,7 +25,14 @@
 - Experiments re-run with 5 runs per loss rate; median and spread plotted.
 - Report claims corrected to match the data.
 
+## Asynchronous buffering and M negotiation
+- A: disk-reader thread and ring buffer (`reader.c`); partial packets
+  are sent when the disk is behind; retransmissions come from memory.
+- B: disk-writer thread and bounded queue (`writer.c`); write errors now
+  fail both sides; the receiver grants M and the sender uses it.
+- Tests for both added; experiments re-run.
+
 ## Not verified
 - Loopback only: no two-host run.
 - Behaviour with a small `net.core.rmem_max` was not measured.
-- Not checked against the specification PDF (not in the repository).
+- No formal, line-by-line review against the specification.
