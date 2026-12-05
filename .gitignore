@@ -1,0 +1,6 @@
+build/
+sender
+receiver
+*.o
+*.d
+__pycache__/

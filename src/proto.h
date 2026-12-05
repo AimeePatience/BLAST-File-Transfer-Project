@@ -1,14 +1,19 @@
 /*
  * proto.h - BLAST protocol shared definitions.
- * Shared by sender.c and receiver.c (reviewed by all team members).
  *
- * Wire format (all integers little-endian, packed):
+ * Wire format (all integers little-endian, packed; converted explicitly
+ * so the code is correct on any host byte order):
  *   pkt_hdr_t header (24 bytes)
  *   seg_t[nseg]     segment list (8 bytes each)
  *   payload         DATA packets only: nrec * record_size bytes
  *
+ * Every packet carries a 16-bit Internet checksum in the header
+ * (`checksum` field, computed over the whole datagram with that field
+ * zeroed). net_send() fills it in and net_recv() silently discards
+ * datagrams that fail verification, so corruption behaves like loss.
+ *
  * FILE_HDR carries the filename as a NUL-terminated string right after
- * the header (nseg = 0, no segment array needed since nseg*8 = 0).
+ * the header (nseg = 0).
  */
 #ifndef BLAST_PROTO_H
 #define BLAST_PROTO_H
@@ -27,11 +32,16 @@
 #define MAX_FILENAME            128
 #define MAX_UDP_PAYLOAD         1400  /* cap whole UDP payload ~MTU-safe */
 #define FILE_HDR_TIMEOUT_MS     1000
-#define BLAST_OVER_TIMEOUT_MS   200
-#define MAX_RETRIES             10
+#define BLAST_OVER_TIMEOUT_MS   50    /* first IS_BLAST_OVER timeout ... */
+#define BLAST_OVER_TIMEOUT_MAX  400   /* ... doubled per miss up to this */
+#define MAX_RETRIES             10    /* FILE_HDR attempts */
+#define MAX_QUERY_RETRIES       20    /* consecutive IS_BLAST_OVER timeouts */
+#define FIN_REPEATS             5
+#define FIN_GAP_MS              20
 #define DEFAULT_M               2000  /* records per blast, range 200-10000 */
 #define DEFAULT_RECORD_SIZE     512
 #define DEFAULT_LINGER_SEC      5
+#define RX_IDLE_ABORT_SEC       30    /* receiver gives up if sender vanishes */
 
 /* ---- packet types ---- */
 enum pkt_type {
@@ -51,9 +61,10 @@ typedef struct {
     uint32_t file_size;      /* total file size in bytes */
     uint32_t blast_start;    /* first record index of blast (inclusive) */
     uint32_t blast_end;      /* last record index of blast (inclusive) */
-    uint32_t param;          /* M (records/blast) for FILE_HDR / FILE_HDR_ACK */
-    uint16_t flags;
-    uint16_t reserved;
+    uint32_t param;          /* M for FILE_HDR/ACK; query sequence number
+                                for IS_BLAST_OVER / REC_MISS */
+    uint16_t flags;          /* unused, must be 0 */
+    uint16_t checksum;       /* Internet checksum of the datagram */
 } pkt_hdr_t;                 /* 24 bytes */
 
 typedef struct {
@@ -64,6 +75,17 @@ typedef struct {
 
 #define PKT_HDR_SIZE   ((uint32_t)sizeof(pkt_hdr_t))
 #define SEG_SIZE       ((uint32_t)sizeof(seg_t))
+#define CHECKSUM_OFF   22u   /* offsetof(pkt_hdr_t, checksum) */
+
+/* Host <-> wire (little-endian) conversion. The operation is its own
+ * inverse, so the same function is used in both directions. They work on
+ * a header/segment *copy*; never call them on a packed buffer in place
+ * unless you mean to. */
+void hdr_swap(pkt_hdr_t *h);
+void seg_swap(seg_t *s);
+
+/* Internet (RFC 1071) checksum helpers used by net.c. */
+uint16_t blast_checksum(const void *buf, size_t len);
 
 /* offset of payload / type-specific body inside a received packet */
 static inline uint32_t pkt_body_off(const pkt_hdr_t *h) {

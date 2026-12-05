@@ -1,16 +1,32 @@
 CC      = gcc
-CFLAGS  = -Wall -Wextra -O2 -std=c11
+CFLAGS  = -Wall -Wextra -O2 -std=c11 -Isrc -MMD -MP
 LDLIBS  =
+BUILD   = build
+
+COMMON  = proto net garbler stats
+SENDER_OBJS   = $(addprefix $(BUILD)/,sender.o   $(COMMON:=.o))
+RECEIVER_OBJS = $(addprefix $(BUILD)/,receiver.o $(COMMON:=.o))
 
 all: sender receiver
 
-sender:   sender.o   proto.o net.o garbler.o stats.o
-receiver: receiver.o proto.o net.o garbler.o stats.o
+sender: $(SENDER_OBJS)
+	$(CC) $^ $(LDLIBS) -o $@
 
-%.o: %.c %.h
+receiver: $(RECEIVER_OBJS)
+	$(CC) $^ $(LDLIBS) -o $@
+
+$(BUILD)/%.o: src/%.c | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-clean:
-	rm -f sender receiver *.o
+$(BUILD):
+	mkdir -p $(BUILD)
 
-.PHONY: all clean
+test: all
+	scripts/edge_tests.sh
+
+clean:
+	rm -rf $(BUILD) sender receiver
+
+-include $(wildcard $(BUILD)/*.d)
+
+.PHONY: all clean test

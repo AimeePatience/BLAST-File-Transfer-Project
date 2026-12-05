@@ -14,7 +14,9 @@ typedef struct {
     uint64_t pkts_dropped;   /* payloads the garbler threw away */
     uint64_t pkts_recv;      /* UDP payloads received */
     uint64_t retransmits;    /* FILE_HDR / IS_BLAST_OVER retransmissions */
-    uint64_t data_bytes;     /* application bytes sent (sender) / written (receiver) */
+    uint64_t pkts_bad;       /* received datagrams failing the checksum */
+    uint64_t pkts_corrupted; /* datagrams the garbler bit-flipped */
+    uint64_t data_bytes;     /* UDP payload bytes handed to the network */
 } blast_stats_t;
 
 extern blast_stats_t g_stats;
